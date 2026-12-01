@@ -36,41 +36,68 @@ def reading(status: str, load: str = "40", voltage: str = "230") -> dict[str, st
 
 class FakeBot:
     def __init__(self, reminder_seconds: float = 600) -> None:
-        self.config = types.SimpleNamespace(ups_watts=2700)
+        self.config = types.SimpleNamespace(
+            ups_watts=2700, overload_load_percent=100, overload_clear_seconds=30
+        )
         self.bypass_reminder_seconds = reminder_seconds
         self.bypass_tracker = None
 
 
-class BypassTrackerTests(unittest.TestCase):
-    def test_summary_has_duration_peak_average_and_overload_time(self) -> None:
-        tracker = BypassTracker(0, T0, reading("OL BYPASS", "50", "228"))
-        tracker.sample(10, T0 + timedelta(seconds=10), reading("OL BYPASS OVER", "120", "235"))
-        tracker.sample(40, T0 + timedelta(seconds=40), reading("OL BYPASS", "50", "231"))
-        summary = tracker.finish(60, T0 + timedelta(seconds=60))
+class AlertReasonTests(unittest.TestCase):
+    def test_load_above_limit_triggers_even_without_flags(self) -> None:
+        # Real MYTON-3000 reading while beeping: no OVER/BYPASS flag.
+        self.assertEqual(
+            bypass.alert_reasons(reading("OL CHRG", "111"), 100),
+            ["load 111% is above 100%"],
+        )
 
-        self.assertEqual(summary.duration_seconds, 60)
+    def test_normal_reading_and_flags(self) -> None:
+        self.assertEqual(bypass.alert_reasons(reading("OL CHRG", "100"), 100), [])
+        self.assertEqual(
+            bypass.alert_reasons(reading("OL BYPASS", "40"), 100),
+            ["UPS reports BYPASS"],
+        )
+        self.assertEqual(
+            bypass.alert_reasons(reading("OL OVER", "40"), 100),
+            ["UPS reports OVERLOAD"],
+        )
+
+
+class BypassTrackerTests(unittest.TestCase):
+    def test_summary_has_duration_peak_and_average(self) -> None:
+        tracker = BypassTracker(0, T0, reading("OL", "105", "228"), ["x"])
+        tracker.sample(10, T0 + timedelta(seconds=10), reading("OL", "120", "235"), True)
+        tracker.sample(40, T0 + timedelta(seconds=40), reading("OL", "60", "231"), False)
+        tracker.sample(70, T0 + timedelta(seconds=70), reading("OL", "60", "231"), False)
+        self.assertTrue(tracker.cleared(70, 30))
+        summary = tracker.finish(70, T0 + timedelta(seconds=70))
+
+        # The episode ends when the load dropped (40 s), not after the hold time.
+        self.assertEqual(summary.duration_seconds, 40)
+        self.assertEqual(summary.ended_at, T0 + timedelta(seconds=40))
         self.assertEqual(summary.peak_load_percent, 120)
-        # 50% for 10 s, 120% for 30 s, 50% for 20 s
-        self.assertAlmostEqual(summary.average_load_percent, (500 + 3600 + 1000) / 60)
-        self.assertEqual(summary.overload_seconds, 30)
-        self.assertEqual(summary.first_overload_at, T0 + timedelta(seconds=10))
+        self.assertEqual(summary.peak_at, T0 + timedelta(seconds=10))
+        # 105% for 10 s, 120% for 30 s
+        self.assertAlmostEqual(summary.average_load_percent, (1050 + 3600) / 40)
         self.assertEqual(summary.min_input_voltage, 228)
         self.assertEqual(summary.max_input_voltage, 235)
 
         text = bypass.left_message(summary, reading("OL"), 2700)
-        self.assertIn("Bypass duration:</b> 1m 0s", text)
-        self.assertIn("120% (~3240 W), 20% / ~540 W over rating", text)
-        self.assertIn("Overload time:</b> 0m 30s", text)
-        self.assertIn("Overload ended:</b> 2026-12-01 14:00:40", text)
+        self.assertIn("UPS BACK TO NORMAL", text)
+        self.assertIn("duration:</b> 0m 40s", text)
+        self.assertIn("120% (~3240 W), 20% / ~540 W over rating at 14:00:10", text)
         self.assertIn("228–235 V", text)
 
-    def test_no_overload_is_reported_plainly(self) -> None:
-        tracker = BypassTracker(0, T0, reading("OL BYPASS"))
-        text = bypass.left_message(tracker.finish(5, T0), reading("OL"), 2700)
-        self.assertIn("none reported during bypass", text)
+    def test_short_dip_does_not_end_episode(self) -> None:
+        tracker = BypassTracker(0, T0, reading("OL", "105"), ["x"])
+        tracker.sample(5, T0, reading("OL", "99"), False)
+        self.assertFalse(tracker.cleared(20, 30))
+        tracker.sample(20, T0, reading("OL", "104"), True)
+        self.assertIsNone(tracker.clear_since)
+        self.assertFalse(tracker.cleared(60, 30))
 
     def test_reminders_follow_interval_and_can_be_off(self) -> None:
-        tracker = BypassTracker(0, T0, reading("OL BYPASS"))
+        tracker = BypassTracker(0, T0, reading("OL", "105"), ["x"])
         self.assertFalse(tracker.reminder_due(299, 300))
         self.assertTrue(tracker.reminder_due(300, 300))
         tracker.mark_reminded(300)
@@ -79,33 +106,40 @@ class BypassTrackerTests(unittest.TestCase):
 
 
 class UpdateBypassTests(unittest.TestCase):
-    def test_enter_remind_and_leave(self) -> None:
+    def test_overload_alert_reminder_and_back_to_normal(self) -> None:
         bot = FakeBot(reminder_seconds=300)
-        self.assertEqual(update_bypass(bot, reading("OL"), 0, True), [])
+        self.assertEqual(update_bypass(bot, reading("OL CHRG", "80"), 0, True), [])
 
-        messages = update_bypass(bot, reading("OL BYPASS"), 5, False)
+        messages = update_bypass(bot, reading("OL CHRG", "111"), 5, False)
         self.assertEqual(len(messages), 1)
-        self.assertIn("UPS IN BYPASS MODE", messages[0])
+        self.assertIn("UPS OVERLOAD / BYPASS", messages[0])
+        self.assertIn("load 111% is above 100%", messages[0])
         self.assertIn("Reminders every 5m 0s", messages[0])
 
-        self.assertEqual(update_bypass(bot, reading("OL BYPASS"), 100, False), [])
-        messages = update_bypass(bot, reading("OL BYPASS"), 305, False)
+        self.assertEqual(update_bypass(bot, reading("OL CHRG", "112"), 100, False), [])
+        messages = update_bypass(bot, reading("OL CHRG", "111"), 305, False)
         self.assertEqual(len(messages), 1)
-        self.assertIn("STILL IN BYPASS", messages[0])
-        self.assertIn("In bypass for:</b> 5m 0s", messages[0])
+        self.assertIn("STILL OVERLOADED", messages[0])
+        self.assertIn("For:</b> 5m 0s", messages[0])
 
-        messages = update_bypass(bot, reading("OL"), 905, False)
+        # Load drops: nothing until it has stayed normal for 30 s.
+        self.assertEqual(update_bypass(bot, reading("OL CHRG", "70"), 905, False), [])
+        self.assertEqual(update_bypass(bot, reading("OL CHRG", "70"), 920, False), [])
+        messages = update_bypass(bot, reading("OL CHRG", "70"), 935, False)
         self.assertEqual(len(messages), 1)
-        self.assertIn("LEFT BYPASS MODE", messages[0])
-        self.assertIn("Bypass duration:</b> 15m 0s", messages[0])
+        self.assertIn("UPS BACK TO NORMAL", messages[0])
+        self.assertIn("duration:</b> 15m 0s", messages[0])
+        self.assertIn("112% (~3024 W)", messages[0])
         self.assertIsNone(bot.bypass_tracker)
 
-    def test_already_in_bypass_at_startup_is_flagged(self) -> None:
+    def test_already_overloaded_at_startup_is_flagged(self) -> None:
         bot = FakeBot()
         messages = update_bypass(bot, reading("OL BYPASS"), 0, True)
-        self.assertIn("already in bypass when the monitor started", messages[0])
-        messages = update_bypass(bot, reading("OL"), 60, False)
+        self.assertIn("already active when the monitor started", messages[0])
+        update_bypass(bot, reading("OL"), 60, False)
+        messages = update_bypass(bot, reading("OL"), 90, False)
         self.assertIn("at least 1m 0s", messages[0])
+        self.assertIn("UPS reported BYPASS:</b> yes", messages[0])
 
 
 class ReminderSettingTests(unittest.TestCase):

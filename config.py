@@ -52,6 +52,8 @@ class Config:
     nut_timeout: float
     data_dir: Path
     nut_failure_warning_threshold: int
+    overload_load_percent: float = 100.0
+    overload_clear_seconds: float = 30.0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -100,4 +102,6 @@ class Config:
             nut_timeout=_positive_float_env("NUT_TIMEOUT", 5.0),
             data_dir=Path(os.getenv("DATA_DIR", "data")).expanduser(),
             nut_failure_warning_threshold=warning_threshold,
+            overload_load_percent=_positive_float_env("OVERLOAD_LOAD_PERCENT", 100.0),
+            overload_clear_seconds=max(_float_env("OVERLOAD_CLEAR_SECONDS", 30.0), 0.0),
         )

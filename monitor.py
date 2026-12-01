@@ -200,7 +200,7 @@ class WorkshopBot:
             tracker = self.bypass_tracker
             if tracker is not None:
                 elapsed = tracker.elapsed(asyncio.get_running_loop().time())
-                text += f"\n\n<b>In bypass for:</b> {format_duration(elapsed)}"
+                text += f"\n\n<b>Overload/bypass for:</b> {format_duration(elapsed)}"
             await update.effective_message.reply_text(text, parse_mode="HTML")
         except Exception as exc:
             LOGGER.exception("UPS command failed")
@@ -228,9 +228,9 @@ class WorkshopBot:
             "/powerstart <name> [duration] — start a test\n"
             "/powerstatus — current test and timer state\n"
             "/powerstop — stop manually and send results\n"
-            "/notification — bypass reminder interval\n"
-            "/notification <duration> — remind every N while in bypass\n"
-            "/notification off — only enter/leave bypass alerts\n\n"
+            "/notification — overload/bypass reminder interval\n"
+            "/notification <duration> — remind every N while overloaded\n"
+            "/notification off — only start/end alerts\n\n"
             "Durations: 4h, 90m, or 2h30m. Example:\n"
             "/powerstart hi_benchy 4h\n\n"
             "For timed tests, the duration is a hard maximum. After printer "
@@ -268,7 +268,7 @@ class WorkshopBot:
                     self.settings_store.save_bypass_reminder_seconds, seconds
                 )
             except OSError as exc:
-                LOGGER.exception("Could not save bypass reminder interval")
+                LOGGER.exception("Could not save reminder interval")
                 await message.reply_text(f"Could not save setting: {exc}")
                 return
             self.bypass_reminder_seconds = seconds
@@ -279,20 +279,22 @@ class WorkshopBot:
 
         interval = bypass.interval_text(self.bypass_reminder_seconds)
         lines = [
-            "<b>Bypass notifications</b>\n",
+            "<b>Overload / bypass notifications</b>\n",
             f"<b>Reminder interval:</b> {interval}",
         ]
         tracker = self.bypass_tracker
         if tracker is None:
-            lines.append("<b>UPS:</b> not in bypass")
+            lines.append("<b>UPS:</b> normal")
         else:
             elapsed = tracker.elapsed(asyncio.get_running_loop().time())
             lines.append(
-                f"<b>UPS:</b> in bypass for {format_duration(elapsed)} "
+                f"<b>UPS:</b> overloaded/bypass for {format_duration(elapsed)} "
                 f"(since {tracker.started_at.strftime(bypass.TIME_FORMAT)})"
             )
         lines.append(
-            "\nEnter/leave bypass alerts are always sent. "
+            f"\nAlerts when load goes above {self.config.overload_load_percent:g}% "
+            "(or the UPS reports OVERLOAD/BYPASS) and when it is back to normal "
+            "are always sent. "
             "Set with /notification 5m, 30m, 1h, or off."
         )
         await message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -529,27 +531,28 @@ class WorkshopBot:
 def update_bypass(
     bot: WorkshopBot, data: dict[str, str], now: float, first_reading: bool
 ) -> list[str]:
-    """Advance bypass tracking with one UPS reading; return messages to send."""
-    in_bypass = "BYPASS" in data.get("ups.status", "").split()
+    """Advance overload/bypass tracking with one reading; return messages to send."""
+    reasons = bypass.alert_reasons(data, bot.config.overload_load_percent)
     tracker = bot.bypass_tracker
     wall = datetime.now()
     watts = bot.config.ups_watts
 
-    if in_bypass and tracker is None:
-        tracker = BypassTracker(now, wall, data, seen_at_startup=first_reading)
+    if tracker is None:
+        if not reasons:
+            return []
+        tracker = BypassTracker(now, wall, data, reasons, seen_at_startup=first_reading)
         bot.bypass_tracker = tracker
         return [
             bypass.entered_message(tracker, data, watts, bot.bypass_reminder_seconds)
         ]
-    if in_bypass and tracker is not None:
-        tracker.sample(now, wall, data)
-        if tracker.reminder_due(now, bot.bypass_reminder_seconds):
-            tracker.mark_reminded(now)
-            return [bypass.reminder_message(tracker, now, data, watts)]
-        return []
-    if tracker is not None:
+
+    tracker.sample(now, wall, data, active=bool(reasons))
+    if tracker.cleared(now, bot.config.overload_clear_seconds):
         bot.bypass_tracker = None
         return [bypass.left_message(tracker.finish(now, wall), data, watts)]
+    if tracker.reminder_due(now, bot.bypass_reminder_seconds):
+        tracker.mark_reminded(now)
+        return [bypass.reminder_message(tracker, now, data, watts)]
     return []
 
 
@@ -602,11 +605,6 @@ async def monitor_ups(app: Application, bot: WorkshopBot) -> None:
                     "<b>UPS LOW BATTERY</b>\n\n"
                     f"<b>Battery:</b> {html.escape(data.get('battery.charge', '?'))}%\n"
                     f"<b>Runtime:</b> {fmt_runtime(data.get('battery.runtime'))}\n"
-                    f"<b>Load:</b> {load_text(data, bot.config.ups_watts)}"
-                )
-            if last_status is not None and "OVER" in current and "OVER" not in previous:
-                notifications.append(
-                    "<b>UPS OVERLOAD</b>\n\n"
                     f"<b>Load:</b> {load_text(data, bot.config.ups_watts)}"
                 )
 

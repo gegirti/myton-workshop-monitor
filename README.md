@@ -1,6 +1,6 @@
 # MYTON-3000 Workshop Power Monitor
 
-A lightweight Raspberry Pi service that reads a MYTON-3000 UPS through Network UPS Tools (NUT), reports UPS state through Telegram, sends automatic mains-failure/recovery, low-battery, overload, and bypass-mode enter/exit alerts, and records named power-measurement sessions for workshop equipment such as 3D printers.
+A lightweight Raspberry Pi service that reads a MYTON-3000 UPS through Network UPS Tools (NUT), reports UPS state through Telegram, sends automatic mains-failure/recovery, low-battery, and overload/bypass alerts with duration and peak-load summaries, and records named power-measurement sessions for workshop equipment such as 3D printers.
 
 ## Requirements
 
@@ -55,6 +55,8 @@ Set the real `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in that file. Never com
 | `AUTO_STOP_ACTIVITY_UNCERTAINTY_MULTIPLIER` | `6` | Activity threshold as a multiple of calibration uncertainty |
 | `AUTO_STOP_ACTIVITY_CONFIRM_SAMPLES` | `3` | Consecutive active samples needed to arm early stop |
 | `UPS_MONITOR_INTERVAL` | `5` | Outage-monitor polling seconds (existing behavior) |
+| `OVERLOAD_LOAD_PERCENT` | `100` | Load above this starts an overload/bypass alert |
+| `OVERLOAD_CLEAR_SECONDS` | `30` | Load must stay normal this long before "back to normal" |
 | `NUT_TIMEOUT` | `5` | Timeout for each `upsc` call |
 | `NUT_FAILURE_WARNING_THRESHOLD` | `3` | Consecutive failures before explicit warning |
 | `DATA_DIR` | `data` | CSV and PNG output directory |
@@ -73,35 +75,15 @@ Relative `DATA_DIR` paths are relative to the service `WorkingDirectory`.
 - `/powerstart <name> [duration]` — start a test, optionally with `4h`, `90m`, or `2h30m`
 - `/powerstatus` — latest values, samples, timer, and smart-finish state
 - `/powerstop` — stop, calculate statistics/energy, and send a PNG graph
-- `/notification` — show the bypass reminder interval and how long the UPS has been in bypass
-- `/notification <duration>` — while in bypass, send a reminder every `5m`, `30m`, `1h`, … (default `10m`, minimum `1m`)
-- `/notification off` — only the enter/leave bypass alerts
+- `/notification` — show the overload/bypass reminder interval and how long it has lasted
+- `/notification <duration>` — while overloaded/in bypass, send a reminder every `5m`, `30m`, `1h`, … (default `10m`, minimum `1m`)
+- `/notification off` — only the start/back-to-normal alerts
 
-## Bypass alerts
+## Overload / bypass alerts
 
-When `ups.status` gains `BYPASS`, the bot sends an alert: mains is going straight to the outputs and the battery is not protecting the equipment. While bypass lasts, it repeats a reminder at the `/notification` interval with the elapsed time, current load, peak load, and overload time so far. When bypass ends, it sends a summary: duration, start/end time, peak and time-weighted average load (with how far the peak was above the UPS rating), total overload time with start/end, and the input-voltage range. If the UPS is already in bypass when the service starts, the alert says so and durations are reported as "at least". `/ups` also shows the current bypass duration. The interval persists in `data/settings.json`; statistics come from the outage-monitor polling (`UPS_MONITOR_INTERVAL`), so they are accurate to about one polling interval.
+The MYTON-3000 beeps when overloaded and may switch to bypass, but over USB NUT keeps reporting `OL CHRG` with no `OVER` or `BYPASS` flag (seen at 111% load). The alert is therefore triggered by the load reading itself: as soon as a poll sees `ups.load` above `OVERLOAD_LOAD_PERCENT` (default 100%), or NUT reports `OVER` or `BYPASS`, the bot sends **UPS OVERLOAD / BYPASS** with the reason, load, input/output voltage, and battery charge.
 
-Example workflow:
-
-1. Put the system in its normal background state, with measured equipment off.
-2. Send `/baseline` and keep that state unchanged for five minutes.
-3. Wait for completion, then send `/price 2.75 TRY` if cost reporting is wanted.
-4. Send `/powerstart Creality_Hi_Benchy` for a manual test, or `/powerstart Creality_Hi_Benchy 4h` for a smart timed test.
-5. Run the printer or other measured equipment.
-6. Send `/powerstatus` at any time without interrupting collection.
-7. Send `/powerstop` for a manual test; a timed test can also finish itself. The calibrated summary, graph, and configured cost estimate are returned to Telegram.
-
-Calibration is local to each installation. It measures the complete background load rather than assuming every Raspberry Pi, modem, and workshop has the same consumption. Valid samples are time-weighted, and the completed calibration is saved atomically to `data/baseline.json`; its raw samples remain in a timestamped calibration CSV. A new successful run replaces the saved value globally for future measurements. A failed or interrupted run leaves the previous value untouched.
-
-The reported uncertainty combines observed baseline variation with the UPS load reading's quantization uncertainty. It is shown as a shaded band around the printer estimate. It describes baseline and measurement resolution, not laboratory-grade instrument accuracy or a confidence interval based on independent samples.
-
-A calibration and power test cannot run simultaneously. Each power-session CSV records the exact calibration value, uncertainty, and source, so later recalibration does not make old results ambiguous.
-
-A timed test uses its duration as a hard maximum. Smart early stop is enabled only when a saved calibration has non-zero uncertainty. It first requires the configured number of consecutive readings above the activity threshold (by default, six times calibration uncertainty). Once armed, it finishes only after the printer contribution remains at or below the idle threshold (by default, three times uncertainty) continuously for five minutes. The thresholds are relative to the active calibrated baseline—not a fixed watt value. If calibration uncertainty is unavailable, the hard timer still works and smart early stop stays disabled.
-
-Only one measurement can run at a time. The initial sample records UPS state, battery charge, and battery voltage. Later samples are appended immediately to a unique UTF-8 CSV in `data/`; generated graphs and per-run timer/price metadata JSON are stored beside their CSV. The current baseline is in `data/baseline.json`, and `/price` persists to `data/settings.json`. These generated files are ignored by Git while `data/.gitkeep` retains the directory. The electricity price is snapshotted when a run starts, so changing it mid-run does not rewrite that run’s result.
-
-Energy is calculated with trapezoidal integration over actual sample timestamps. A failed NUT sample is logged and skipped; the next scheduled sample is still attempted. Telegram failures are logged without stopping local sampling or outage monitoring.
+While it lasts, a reminder repeats at the `/notification` interval with elapsed time, current load, and peak load so far. Once the load has stayed normal for `OVERLOAD_CLEAR_SECONDS` (default 30 s, so a load hovering around the limit does not spam), the bot sends **UPS BACK TO NORMAL**: duration, start/end time, peak load with time and how far it exceeded the rating, time-weighted average load, whether NUT reported BYPASS, and the input-voltage range. If the condition is already present when the service starts, durations are reported as "at least". `/ups` shows the current duration. Detection runs on the outage-monitor poll (`UPS_MONITOR_INTERVAL`), so the first alert arrives within one polling interval.
 
 ## systemd
 
