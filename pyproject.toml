@@ -1,0 +1,9 @@
+[project]
+name = "myton-3000-ups-bb"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib>=3.6,<4",
+    "pillow>=10,<13",
+    "python-telegram-bot>=20,<23",
+]
