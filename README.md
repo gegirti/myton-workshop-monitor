@@ -1,6 +1,6 @@
 # MYTON-3000 Workshop Power Monitor
 
-A lightweight Raspberry Pi service that reads a MYTON-3000 UPS through Network UPS Tools (NUT), reports UPS state through Telegram, sends automatic mains-failure/recovery, low-battery, and overload alerts, and records named power-measurement sessions for workshop equipment such as 3D printers.
+A lightweight Raspberry Pi service that reads a MYTON-3000 UPS through Network UPS Tools (NUT), reports UPS state through Telegram, sends automatic mains-failure/recovery, low-battery, overload, and bypass-mode enter/exit alerts, and records named power-measurement sessions for workshop equipment such as 3D printers.
 
 ## Requirements
 

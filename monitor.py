@@ -60,6 +60,36 @@ def ups_message(data: dict[str, str], ups_watts: float) -> str:
     )
 
 
+def bypass_transition(previous: set[str], current: set[str]) -> str | None:
+    """Return "entered"/"cleared" when the BYPASS flag changes, else None."""
+    if "BYPASS" in current and "BYPASS" not in previous:
+        return "entered"
+    if "BYPASS" in previous and "BYPASS" not in current:
+        return "cleared"
+    return None
+
+
+def bypass_message(transition: str, data: dict[str, str], ups_watts: float) -> str:
+    value = lambda key: html.escape(data.get(key, "?"))
+    status = html.escape(status_text(data.get("ups.status", "?")))
+    if transition == "entered":
+        return (
+            "<b>UPS IN BYPASS MODE</b>\n\n"
+            "Mains is passing straight to the outputs. "
+            "Equipment is NOT protected by the battery.\n\n"
+            f"<b>Status:</b> {status}\n"
+            f"<b>Load:</b> {load_text(data, ups_watts)}\n"
+            f"<b>Input voltage:</b> {value('input.voltage')} V\n"
+            f"<b>Battery:</b> {value('battery.charge')}%"
+        )
+    return (
+        "<b>UPS LEFT BYPASS MODE</b>\n\n"
+        f"<b>Status:</b> {status}\n"
+        f"<b>Load:</b> {load_text(data, ups_watts)}\n"
+        f"<b>Battery:</b> {value('battery.charge')}%"
+    )
+
+
 def _number(value: object, suffix: str = "", decimals: int = 0) -> str:
     if value is None:
         return "Unknown"
@@ -505,6 +535,12 @@ async def monitor_ups(app: Application, bot: WorkshopBot) -> None:
                     "<b>UPS OVERLOAD</b>\n\n"
                     f"<b>Load:</b> {load_text(data, bot.config.ups_watts)}"
                 )
+            if last_status is not None:
+                transition = bypass_transition(previous, current)
+                if transition is not None:
+                    notifications.append(
+                        bypass_message(transition, data, bot.config.ups_watts)
+                    )
 
             all_sent = True
             for message in notifications:
