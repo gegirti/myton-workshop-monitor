@@ -73,6 +73,13 @@ Relative `DATA_DIR` paths are relative to the service `WorkingDirectory`.
 - `/powerstart <name> [duration]` — start a test, optionally with `4h`, `90m`, or `2h30m`
 - `/powerstatus` — latest values, samples, timer, and smart-finish state
 - `/powerstop` — stop, calculate statistics/energy, and send a PNG graph
+- `/notification` — show the bypass reminder interval and how long the UPS has been in bypass
+- `/notification <duration>` — while in bypass, send a reminder every `5m`, `30m`, `1h`, … (default `10m`, minimum `1m`)
+- `/notification off` — only the enter/leave bypass alerts
+
+## Bypass alerts
+
+When `ups.status` gains `BYPASS`, the bot sends an alert: mains is going straight to the outputs and the battery is not protecting the equipment. While bypass lasts, it repeats a reminder at the `/notification` interval with the elapsed time, current load, peak load, and overload time so far. When bypass ends, it sends a summary: duration, start/end time, peak and time-weighted average load (with how far the peak was above the UPS rating), total overload time with start/end, and the input-voltage range. If the UPS is already in bypass when the service starts, the alert says so and durations are reported as "at least". `/ups` also shows the current bypass duration. The interval persists in `data/settings.json`; statistics come from the outage-monitor polling (`UPS_MONITOR_INTERVAL`), so they are accurate to about one polling interval.
 
 Example workflow:
 
@@ -121,7 +128,7 @@ python3 -m unittest discover -v
 For a syntax check:
 
 ```bash
-python3 -m compileall -q monitor.py config.py ups.py power_logger.py power_controller.py settings.py calibration.py plotting.py telegram_calibration.py tests
+python3 -m compileall -q monitor.py bypass.py config.py ups.py power_logger.py power_controller.py settings.py calibration.py plotting.py telegram_calibration.py tests
 ```
 
 ## Measurement limitations

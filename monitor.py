@@ -6,17 +6,21 @@ import asyncio
 import html
 import logging
 import signal
+from datetime import datetime
 from decimal import Decimal
 
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
+import bypass
+from bypass import BypassTracker
 from calibration import CalibrationManager, CalibrationStore
 from config import Config
 from plotting import generate_plot
 from power_controller import (
     CompletedPowerTest,
     PowerController,
+    parse_duration,
     parse_powerstart_args,
 )
 from power_logger import (
@@ -57,36 +61,6 @@ def ups_message(data: dict[str, str], ups_watts: float) -> str:
         f"Frequency: {value('output.frequency')} Hz\n\n"
         "<b>Device</b>\n"
         f"{value('ups.mfr')} {value('ups.model')}"
-    )
-
-
-def bypass_transition(previous: set[str], current: set[str]) -> str | None:
-    """Return "entered"/"cleared" when the BYPASS flag changes, else None."""
-    if "BYPASS" in current and "BYPASS" not in previous:
-        return "entered"
-    if "BYPASS" in previous and "BYPASS" not in current:
-        return "cleared"
-    return None
-
-
-def bypass_message(transition: str, data: dict[str, str], ups_watts: float) -> str:
-    value = lambda key: html.escape(data.get(key, "?"))
-    status = html.escape(status_text(data.get("ups.status", "?")))
-    if transition == "entered":
-        return (
-            "<b>UPS IN BYPASS MODE</b>\n\n"
-            "Mains is passing straight to the outputs. "
-            "Equipment is NOT protected by the battery.\n\n"
-            f"<b>Status:</b> {status}\n"
-            f"<b>Load:</b> {load_text(data, ups_watts)}\n"
-            f"<b>Input voltage:</b> {value('input.voltage')} V\n"
-            f"<b>Battery:</b> {value('battery.charge')}%"
-        )
-    return (
-        "<b>UPS LEFT BYPASS MODE</b>\n\n"
-        f"<b>Status:</b> {status}\n"
-        f"<b>Load:</b> {load_text(data, ups_watts)}\n"
-        f"<b>Battery:</b> {value('battery.charge')}%"
     )
 
 
@@ -193,6 +167,10 @@ class WorkshopBot:
         )
         self.settings_store = SettingsStore(config.data_dir / "settings.json")
         self.electricity_price = self.settings_store.load_price()
+        self.bypass_reminder_seconds = self.settings_store.load_bypass_reminder_seconds(
+            bypass.DEFAULT_REMINDER_SECONDS
+        )
+        self.bypass_tracker: BypassTracker | None = None
         self.power = PowerController(
             manager=self.manager,
             idle_duration_seconds=config.auto_stop_idle_duration,
@@ -218,9 +196,12 @@ class WorkshopBot:
             data = await asyncio.to_thread(
                 read_ups, self.config.ups_name, self.config.nut_timeout
             )
-            await update.effective_message.reply_text(
-                ups_message(data, self.config.ups_watts), parse_mode="HTML"
-            )
+            text = ups_message(data, self.config.ups_watts)
+            tracker = self.bypass_tracker
+            if tracker is not None:
+                elapsed = tracker.elapsed(asyncio.get_running_loop().time())
+                text += f"\n\n<b>In bypass for:</b> {format_duration(elapsed)}"
+            await update.effective_message.reply_text(text, parse_mode="HTML")
         except Exception as exc:
             LOGGER.exception("UPS command failed")
             await update.effective_message.reply_text(f"UPS error:\n{exc}")
@@ -246,13 +227,75 @@ class WorkshopBot:
             "/price clear — remove saved price\n"
             "/powerstart <name> [duration] — start a test\n"
             "/powerstatus — current test and timer state\n"
-            "/powerstop — stop manually and send results\n\n"
+            "/powerstop — stop manually and send results\n"
+            "/notification — bypass reminder interval\n"
+            "/notification <duration> — remind every N while in bypass\n"
+            "/notification off — only enter/leave bypass alerts\n\n"
             "Durations: 4h, 90m, or 2h30m. Example:\n"
             "/powerstart hi_benchy 4h\n\n"
             "For timed tests, the duration is a hard maximum. After printer "
             "activity is detected above calibrated noise, five continuous "
             "minutes back at calibrated idle ends the test early."
         )
+
+    async def notification_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        message = update.effective_message
+        if message is None:
+            return
+        args = list(context.args or [])
+        if len(args) > 1:
+            await message.reply_text(
+                "Usage: /notification, /notification 10m, or /notification off"
+            )
+            return
+        if args:
+            raw = args[0].strip().lower()
+            if raw in {"off", "0", "stop", "none"}:
+                seconds = 0.0
+            else:
+                try:
+                    seconds = parse_duration(raw)
+                except ValueError as exc:
+                    await message.reply_text(f"{exc}. Example: /notification 30m")
+                    return
+                if seconds < bypass.MIN_REMINDER_SECONDS:
+                    await message.reply_text("Minimum reminder interval is 1m.")
+                    return
+            try:
+                await asyncio.to_thread(
+                    self.settings_store.save_bypass_reminder_seconds, seconds
+                )
+            except OSError as exc:
+                LOGGER.exception("Could not save bypass reminder interval")
+                await message.reply_text(f"Could not save setting: {exc}")
+                return
+            self.bypass_reminder_seconds = seconds
+            tracker = self.bypass_tracker
+            if tracker is not None:
+                # Count the new interval from now rather than firing at once.
+                tracker.mark_reminded(asyncio.get_running_loop().time())
+
+        interval = bypass.interval_text(self.bypass_reminder_seconds)
+        lines = [
+            "<b>Bypass notifications</b>\n",
+            f"<b>Reminder interval:</b> {interval}",
+        ]
+        tracker = self.bypass_tracker
+        if tracker is None:
+            lines.append("<b>UPS:</b> not in bypass")
+        else:
+            elapsed = tracker.elapsed(asyncio.get_running_loop().time())
+            lines.append(
+                f"<b>UPS:</b> in bypass for {format_duration(elapsed)} "
+                f"(since {tracker.started_at.strftime(bypass.TIME_FORMAT)})"
+            )
+        lines.append(
+            "\nEnter/leave bypass alerts are always sent. "
+            "Set with /notification 5m, 30m, 1h, or off."
+        )
+        await message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def price_command(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -483,11 +526,42 @@ class WorkshopBot:
         )
 
 
+def update_bypass(
+    bot: WorkshopBot, data: dict[str, str], now: float, first_reading: bool
+) -> list[str]:
+    """Advance bypass tracking with one UPS reading; return messages to send."""
+    in_bypass = "BYPASS" in data.get("ups.status", "").split()
+    tracker = bot.bypass_tracker
+    wall = datetime.now()
+    watts = bot.config.ups_watts
+
+    if in_bypass and tracker is None:
+        tracker = BypassTracker(now, wall, data, seen_at_startup=first_reading)
+        bot.bypass_tracker = tracker
+        return [
+            bypass.entered_message(tracker, data, watts, bot.bypass_reminder_seconds)
+        ]
+    if in_bypass and tracker is not None:
+        tracker.sample(now, wall, data)
+        if tracker.reminder_due(now, bot.bypass_reminder_seconds):
+            tracker.mark_reminded(now)
+            return [bypass.reminder_message(tracker, now, data, watts)]
+        return []
+    if tracker is not None:
+        bot.bypass_tracker = None
+        return [bypass.left_message(tracker.finish(now, wall), data, watts)]
+    return []
+
+
 async def monitor_ups(app: Application, bot: WorkshopBot) -> None:
     last_status: str | None = None
     outage_started: float | None = None
     consecutive_failures = 0
     loop = asyncio.get_running_loop()
+    # Bypass messages are queued and retried, because the tracker has already
+    # moved on and the transition will not be detected a second time.
+    bypass_outbox: list[str] = []
+    first_reading = True
 
     while True:
         try:
@@ -535,12 +609,11 @@ async def monitor_ups(app: Application, bot: WorkshopBot) -> None:
                     "<b>UPS OVERLOAD</b>\n\n"
                     f"<b>Load:</b> {load_text(data, bot.config.ups_watts)}"
                 )
-            if last_status is not None:
-                transition = bypass_transition(previous, current)
-                if transition is not None:
-                    notifications.append(
-                        bypass_message(transition, data, bot.config.ups_watts)
-                    )
+
+            bypass_outbox.extend(
+                update_bypass(bot, data, loop.time(), first_reading)
+            )
+            first_reading = False
 
             all_sent = True
             for message in notifications:
@@ -555,6 +628,18 @@ async def monitor_ups(app: Application, bot: WorkshopBot) -> None:
                     LOGGER.exception("Could not send UPS state notification")
             if all_sent:
                 last_status = status
+            while bypass_outbox:
+                try:
+                    await app.bot.send_message(
+                        chat_id=bot.config.telegram_chat_id,
+                        text=bypass_outbox[0],
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    LOGGER.exception("Could not send bypass notification; will retry")
+                    break
+                bypass_outbox.pop(0)
+            del bypass_outbox[:-10]
             if consecutive_failures:
                 LOGGER.info("NUT outage monitoring recovered")
             consecutive_failures = 0
@@ -585,6 +670,7 @@ async def main() -> None:
     app = Application.builder().token(config.telegram_bot_token).build()
     app.add_handler(CommandHandler("help", bot.help_command))
     app.add_handler(CommandHandler("price", bot.price_command))
+    app.add_handler(CommandHandler("notification", bot.notification_command))
     app.add_handler(CommandHandler("ups", bot.ups_command))
     app.add_handler(CommandHandler("powerstart", bot.power_start_command))
     app.add_handler(CommandHandler("powerstop", bot.power_stop_command))

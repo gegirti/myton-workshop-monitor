@@ -59,6 +59,30 @@ class SettingsStore:
             return None
 
     def save_price(self, price: ElectricityPrice | None) -> None:
+        self._update("electricity_price", None if price is None else asdict(price))
+
+    def load_bypass_reminder_seconds(self, default: float) -> float:
+        """Saved bypass reminder interval; 0 means reminders are off."""
+        try:
+            values = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = values.get("bypass_reminder_seconds")
+            if raw is None:
+                return default
+            seconds = float(raw)
+            if seconds < 0:
+                raise ValueError("bypass_reminder_seconds must not be negative")
+            return seconds
+        except FileNotFoundError:
+            return default
+        except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            LOGGER.exception("Could not load settings from %s", self.path)
+            return default
+
+    def save_bypass_reminder_seconds(self, seconds: float) -> None:
+        self._update("bypass_reminder_seconds", seconds)
+
+    def _update(self, key: str, value: object | None) -> None:
+        """Set (or remove, when value is None) one key, keeping the others."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         values: dict[str, object] = {}
         try:
@@ -68,10 +92,10 @@ class SettingsStore:
         except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
             pass
 
-        if price is None:
-            values.pop("electricity_price", None)
+        if value is None:
+            values.pop(key, None)
         else:
-            values["electricity_price"] = asdict(price)
+            values[key] = value
 
         temporary_path = self.path.with_suffix(".json.tmp")
         temporary_path.write_text(
